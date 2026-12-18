@@ -1,24 +1,30 @@
 # -*- coding: utf-8 -*-
 # ==============================================================================
-# UO Forever - Tabbed Personal Runebook Gump for Razor Enhanced (v9.0)
+# UO Forever - Tabbed Personal Runebook Gump for Razor Enhanced (v10.0)
+#   - Tracks Main Atlas position & Minimized Scroll position independently
+#   - Minimized Scroll button stays always visible to toggle the Atlas
 # ==============================================================================
 import re
 import traceback
 
 # --- CONFIGURATION ---
 SCAN_SUBCONTAINERS = True       # Set False to only scan top-level backpack
-CLOSE_GUMP_AFTER_CAST = False   # Set True to close gump after clicking Recall/Gate
+CLOSE_MAIN_AFTER_CAST = False   # Set True to hide the main Atlas after Recall/Gate
 AUTO_ENTER_GATE = False         # Set True to auto-enter the gate you open
-GUMP_X = 150                    # Initial X screen position
-GUMP_Y = 150                    # Initial Y screen position
+DEFAULT_MAIN_X = 150            # Fallback X for main Atlas
+DEFAULT_MAIN_Y = 150            # Fallback Y for main Atlas
+DEFAULT_MINI_X = 50             # Fallback X for minimized scroll widget
+DEFAULT_MINI_Y = 50             # Fallback Y for minimized scroll widget
+SCREEN_WIDTH = 1280             # Set to your game window width (e.g., 1280, 1920)
+SCREEN_HEIGHT = 720             # Set to your game window height (e.g., 720, 1080)
 
 # UO Forever Constants
 RUNEBOOK_ITEM_ID = 0x22C5
 RUNEBOOK_GUMP_ID = 1431013363
 GATE_ITEM_ID = 0x0F6C
 GATE_CONFIRM_GUMP_ID = 3716879466
-CUSTOM_GUMP_ID = 987654321
-MINIMIZED_PAGE = 99
+MAIN_GUMP_ID = 987654321
+MINI_GUMP_ID = 987654322
 
 
 class RunebookData:
@@ -27,6 +33,45 @@ class RunebookData:
         self.name = name
         self.hue = hue
         self.runes = runes
+
+
+def get_saved_pos(prefix, default_x, default_y, gump_width, gump_height):
+    """Loads saved X/Y coordinates for a specific gump prefix and clamps to screen."""
+    x = default_x
+    y = default_y
+    key_x = "{0}_X".format(prefix)
+    key_y = "{0}_Y".format(prefix)
+
+    if Misc.CheckSharedValue(key_x):
+        try:
+            x = int(Misc.ReadSharedValue(key_x))
+        except Exception:
+            x = default_x
+    if Misc.CheckSharedValue(key_y):
+        try:
+            y = int(Misc.ReadSharedValue(key_y))
+        except Exception:
+            y = default_y
+
+    max_x = max(0, SCREEN_WIDTH - gump_width)
+    max_y = max(0, SCREEN_HEIGHT - gump_height)
+    x = max(0, min(x, max_x))
+    y = max(0, min(y, max_y))
+    return x, y
+
+
+def save_pos(prefix, gd):
+    """Saves X/Y coordinates for a specific gump prefix, ignoring invalid (0,0) values."""
+    if gd is None:
+        return
+    try:
+        gx = int(gd.x)
+        gy = int(gd.y)
+        if gx > 0 and gy > 0:
+            Misc.SetSharedValue("{0}_X".format(prefix), gx)
+            Misc.SetSharedValue("{0}_Y".format(prefix), gy)
+    except Exception:
+        pass
 
 
 def sanitize_html(text):
@@ -166,14 +211,30 @@ def cast_from_runebook(book_serial, rune_index, is_recall=True):
                 Gumps.SendAction(GATE_CONFIRM_GUMP_ID, 1)
 
 
-def draw_gump(books):
-    """
-    Builds a single multi-page gump where:
-      - Page 0: Empty (so Page 99 minimized scroll has no giant background behind it)
-      - Pages 1..N: Expanded Rune Atlas pages (one per runebook)
-      - Page 99: Compact Minimized Scroll widget (instant native client switch!)
-    """
-    Gumps.CloseGump(CUSTOM_GUMP_ID)
+def draw_mini_gump():
+    """Draws the always-visible minimized scroll widget at its own saved position."""
+    Gumps.CloseGump(MINI_GUMP_ID)
+    mini_w = 140
+    mini_h = 46
+    mx, my = get_saved_pos("Atlas_Mini", DEFAULT_MINI_X, DEFAULT_MINI_Y, mini_w, mini_h)
+
+    gd = Gumps.CreateGump(movable=True)
+    Gumps.AddPage(gd, 0)
+
+    Gumps.AddBackground(gd, 0, 0, mini_w, mini_h, 9270)
+    Gumps.AddImageTiled(gd, 5, 5, mini_w - 10, mini_h - 10, 2624)
+    Gumps.AddItem(gd, 6, 10, 0x14ED)
+
+    # Toggle button (ID: 999) opens or hides the main Atlas window
+    Gumps.AddButton(gd, 44, 12, 4005, 4007, 999, 1, 0)
+    Gumps.AddHtml(gd, 80, 13, 55, 22, '<BASEFONT COLOR="#FFD700" SIZE="4">Atlas</BASEFONT>', False, False)
+
+    Gumps.SendGump(MINI_GUMP_ID, Player.Serial, mx, my, gd.gumpDefinition, gd.gumpStrings)
+
+
+def draw_main_gump(books, active_book_idx=0):
+    """Draws the full tabbed Rune Atlas window at its own saved position."""
+    Gumps.CloseGump(MAIN_GUMP_ID)
 
     gd = Gumps.CreateGump(movable=True)
     Gumps.AddPage(gd, 0)
@@ -188,18 +249,26 @@ def draw_gump(books):
     body_height = 360
     total_height = header_height + body_height + 35
 
+    gx, gy = get_saved_pos("Atlas_Main", DEFAULT_MAIN_X, DEFAULT_MAIN_Y, gump_width, total_height)
+
     if not books:
         Gumps.AddBackground(gd, 0, 0, gump_width, 140, 9270)
         Gumps.AddImageTiled(gd, 6, 6, gump_width - 12, 128, 2624)
         Gumps.AddButton(gd, gump_width - 42, 14, 4017, 4019, 996, 1, 0)
         empty_books_html = '<BASEFONT COLOR="#FF6347" SIZE="4">No runebooks found in your backpack!</BASEFONT>'
         Gumps.AddHtml(gd, 30, 55, 480, 40, empty_books_html, False, False)
-        Gumps.SendGump(CUSTOM_GUMP_ID, Player.Serial, GUMP_X, GUMP_Y, gd.gumpDefinition, gd.gumpStrings)
+        Gumps.SendGump(MAIN_GUMP_ID, Player.Serial, gx, gy, gd.gumpDefinition, gd.gumpStrings)
         return
 
-    # --- EXPANDED PAGES (Page 1..N) ---
-    for book_idx, current_book in enumerate(books):
-        page_num = book_idx + 1
+    if active_book_idx < 0 or active_book_idx >= len(books):
+        active_book_idx = 0
+
+    page_order = [active_book_idx] + [i for i in range(len(books)) if i != active_book_idx]
+    book_to_page = {b_idx: (p_pos + 1) for p_pos, b_idx in enumerate(page_order)}
+
+    for book_idx in page_order:
+        current_book = books[book_idx]
+        page_num = book_to_page[book_idx]
         Gumps.AddPage(gd, page_num)
 
         # Main Window Frame
@@ -210,22 +279,22 @@ def draw_gump(books):
         title_html = '<BASEFONT COLOR="#FFD700" SIZE="5">Personal Rune Atlas</BASEFONT>'
         Gumps.AddHtml(gd, 20, 14, 240, 28, title_html, False, False)
 
-        # Rescan Button (buttonType=1, buttonID=998)
+        # Rescan Button (buttonID=998)
         Gumps.AddButton(gd, gump_width - 235, 14, 4005, 4007, 998, 1, 0)
         rescan_html = '<BASEFONT COLOR="#87CEFA" SIZE="4">Rescan</BASEFONT>'
         Gumps.AddHtml(gd, gump_width - 200, 16, 60, 25, rescan_html, False, False)
 
-        # Minimize Button -> Native switch to Page 99 (buttonType=0, param=MINIMIZED_PAGE)
-        Gumps.AddButton(gd, gump_width - 130, 14, 4014, 4016, 0, 0, MINIMIZED_PAGE)
+        # Hide Button (buttonID=997) - closes only the main window; mini widget stays up
+        Gumps.AddButton(gd, gump_width - 130, 14, 4014, 4016, 997, 1, 0)
         min_html = '<BASEFONT COLOR="#FFD700" SIZE="4">Hide</BASEFONT>'
         Gumps.AddHtml(gd, gump_width - 95, 16, 45, 25, min_html, False, False)
 
-        # Close Button (buttonType=1, buttonID=996)
+        # Close Script Button (buttonID=996) - exits the entire script
         Gumps.AddButton(gd, gump_width - 42, 14, 4017, 4019, 996, 1, 0)
 
-        # Draw All Tabs (highlighting current_book)
+        # Tabs
         for idx, book in enumerate(books):
-            target_page = idx + 1
+            target_page = book_to_page[idx]
             row = idx // tabs_per_row
             col = idx % tabs_per_row
             tx = 15 + (col * (tab_width + 2))
@@ -250,7 +319,7 @@ def draw_gump(books):
         content_y = header_height + 6
         Gumps.AddImageTiled(gd, 15, content_y - 6, gump_width - 30, 2, 9354)
 
-        # Draw the 16 rune slots for this book
+        # 16 Rune Slots
         for slot in range(16):
             rune_name = current_book.runes[slot]
             is_empty = (rune_name.lower() == "empty")
@@ -281,7 +350,7 @@ def draw_gump(books):
                 Gumps.AddButton(gd, rx + 212, ry + 9, 2103, 2104, gate_btn_id, 1, 0)
                 Gumps.AddHtml(gd, rx + 228, ry + 8, 25, 24, '<BASEFONT COLOR="#FF7755" SIZE="4">G</BASEFONT>', False, False)
 
-        # Footer showing active book name
+        # Footer
         footer_y = total_height - 28
         footer_html = (
             '<BASEFONT COLOR="#BBBBBB" SIZE="4">'
@@ -292,68 +361,97 @@ def draw_gump(books):
         )
         Gumps.AddHtml(gd, 20, footer_y, 520, 24, footer_html, False, False)
 
-    # --- PAGE 99: COMPACT MINIMIZED SCROLL VIEW ---
-    Gumps.AddPage(gd, MINIMIZED_PAGE)
-    Gumps.AddBackground(gd, 0, 0, 140, 46, 9270)
-    Gumps.AddImageTiled(gd, 5, 5, 130, 36, 2624)
-    # Item art 0x14ED (5357 = scroll) + clickable expand button (buttonType=0, param=1)
-    Gumps.AddItem(gd, 6, 10, 0x14ED)
-    Gumps.AddButton(gd, 44, 12, 4005, 4007, 0, 0, 1)
-    Gumps.AddHtml(gd, 80, 13, 55, 22, '<BASEFONT COLOR="#FFD700" SIZE="4">Atlas</BASEFONT>', False, False)
-
-    Gumps.SendGump(CUSTOM_GUMP_ID, Player.Serial, GUMP_X, GUMP_Y, gd.gumpDefinition, gd.gumpStrings)
+    Gumps.SendGump(MAIN_GUMP_ID, Player.Serial, gx, gy, gd.gumpDefinition, gd.gumpStrings)
 
 
 def main():
     try:
         books = scan_backpack_runebooks()
-        draw_gump(books)
+        last_book_idx = 0
+        main_open = True
+
+        # Always show the minimized scroll toggle, and open the main Atlas on start
+        draw_mini_gump()
+        draw_main_gump(books, last_book_idx)
 
         while Player.Connected:
-            if Gumps.WaitForGump(CUSTOM_GUMP_ID, 250):
-                gd = Gumps.GetGumpData(CUSTOM_GUMP_ID)
-                btn = gd.buttonid if gd is not None else -1
+            # --- 1. Check the always-visible Minimized Scroll gump ---
+            mini_gd = Gumps.GetGumpData(MINI_GUMP_ID)
+            if mini_gd is not None and mini_gd.buttonid != -1:
+                m_btn = mini_gd.buttonid
+                save_pos("Atlas_Mini", mini_gd)
+                mini_gd.buttonid = -1
 
-                if gd is not None:
-                    gd.buttonid = -1
+                if m_btn == 999:
+                    if main_open:
+                        main_open = False
+                        Gumps.CloseGump(MAIN_GUMP_ID)
+                    else:
+                        main_open = True
+                        draw_main_gump(books, last_book_idx)
+                    # Redraw mini gump so it stays visible and responsive
+                    draw_mini_gump()
 
-                if btn == 996:
-                    Gumps.CloseGump(CUSTOM_GUMP_ID)
-                    Player.HeadMessage(68, "Rune Atlas closed.")
-                    break
+            # --- 2. Check the Main Rune Atlas gump (only when open) ---
+            if main_open:
+                main_gd = Gumps.GetGumpData(MAIN_GUMP_ID)
+                if main_gd is not None and main_gd.buttonid != -1:
+                    btn = main_gd.buttonid
+                    save_pos("Atlas_Main", main_gd)
+                    main_gd.buttonid = -1
 
-                elif btn == 998:
-                    books = scan_backpack_runebooks()
-                    draw_gump(books)
+                    if btn == 996:
+                        # Close button stops the entire script
+                        Gumps.CloseGump(MAIN_GUMP_ID)
+                        Gumps.CloseGump(MINI_GUMP_ID)
+                        Player.HeadMessage(68, "Rune Atlas closed.")
+                        break
 
-                elif 10000 <= btn < 20000:
-                    offset = btn - 10000
-                    book_idx = offset // 100
-                    slot = offset % 100
-                    if 0 <= book_idx < len(books) and 0 <= slot < 16:
-                        book = books[book_idx]
-                        Player.HeadMessage(88, "Recalling to: {0}".format(book.runes[slot]))
-                        cast_from_runebook(book.serial, slot, is_recall=True)
-                        if CLOSE_GUMP_AFTER_CAST:
-                            Gumps.CloseGump(CUSTOM_GUMP_ID)
-                            break
-                        draw_gump(books)
+                    elif btn == 997:
+                        # Hide button closes only the main Atlas; mini scroll stays visible
+                        main_open = False
+                        Gumps.CloseGump(MAIN_GUMP_ID)
 
-                elif 20000 <= btn < 30000:
-                    offset = btn - 20000
-                    book_idx = offset // 100
-                    slot = offset % 100
-                    if 0 <= book_idx < len(books) and 0 <= slot < 16:
-                        book = books[book_idx]
-                        Player.HeadMessage(38, "Gating to: {0}".format(book.runes[slot]))
-                        cast_from_runebook(book.serial, slot, is_recall=False)
-                        if CLOSE_GUMP_AFTER_CAST:
-                            Gumps.CloseGump(CUSTOM_GUMP_ID)
-                            break
-                        draw_gump(books)
+                    elif btn == 998:
+                        books = scan_backpack_runebooks()
+                        if last_book_idx >= len(books):
+                            last_book_idx = 0
+                        draw_main_gump(books, last_book_idx)
+
+                    elif 10000 <= btn < 20000:
+                        offset = btn - 10000
+                        book_idx = offset // 100
+                        slot = offset % 100
+                        if 0 <= book_idx < len(books) and 0 <= slot < 16:
+                            last_book_idx = book_idx
+                            book = books[book_idx]
+                            Player.HeadMessage(88, "Recalling to: {0}".format(book.runes[slot]))
+                            cast_from_runebook(book.serial, slot, is_recall=True)
+                            if CLOSE_MAIN_AFTER_CAST:
+                                main_open = False
+                                Gumps.CloseGump(MAIN_GUMP_ID)
+                            else:
+                                draw_main_gump(books, last_book_idx)
+
+                    elif 20000 <= btn < 30000:
+                        offset = btn - 20000
+                        book_idx = offset // 100
+                        slot = offset % 100
+                        if 0 <= book_idx < len(books) and 0 <= slot < 16:
+                            last_book_idx = book_idx
+                            book = books[book_idx]
+                            Player.HeadMessage(38, "Gating to: {0}".format(book.runes[slot]))
+                            cast_from_runebook(book.serial, slot, is_recall=False)
+                            if CLOSE_MAIN_AFTER_CAST:
+                                main_open = False
+                                Gumps.CloseGump(MAIN_GUMP_ID)
+                            else:
+                                draw_main_gump(books, last_book_idx)
 
             Misc.Pause(50)
     except Exception as e:
+        if "being aborted" in str(e).lower():
+            return
         Player.HeadMessage(33, "Atlas Error: {0}".format(str(e)))
         Misc.SendMessage(traceback.format_exc(), 33)
 
